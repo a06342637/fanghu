@@ -5,6 +5,8 @@ import sys
 import tempfile
 import types
 import unittest
+import re
+import subprocess
 from unittest import mock
 
 if os.name != "posix":
@@ -15,6 +17,28 @@ spec.loader.exec_module(fh)
 
 
 class SecurityTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "POSIX shell command test")
+    def test_one_line_download_discards_partial_content(self):
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        command = re.search(r"```sh\n([^\n]+)\n```", readme).group(1)
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            def downloader(name, content, result):
+                path = base / name
+                path.write_text("#!/bin/sh\nprintf '%s' '" + content + "'\nexit " + str(result) + "\n")
+                os.chmod(str(path), 0o700)
+            env = dict(os.environ, PATH=directory + os.pathsep + os.environ.get("PATH", ""))
+            downloader("curl", 'echo PARTIAL_SHOULD_NEVER_RUN;', 1)
+            downloader("wget", 'echo FULL_DOWNLOAD_OK', 0)
+            result = subprocess.run(["sh", "-c", command], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "FULL_DOWNLOAD_OK")
+            downloader("wget", 'echo SECOND_PARTIAL_SHOULD_NEVER_RUN;', 1)
+            result = subprocess.run(["sh", "-c", command], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("PARTIAL_SHOULD_NEVER_RUN", result.stdout)
+            self.assertIn("下载失败", result.stderr)
+
     def test_ip_and_cidr_validation(self):
         for bad in ("1.2.3.4;touch /tmp/pwn", "$(id)", "--help", "::1%eth0", "1.2.3.999", "", "1.2.3.4\n"):
             with self.subTest(bad=bad), self.assertRaises(fh.Error):

@@ -10,64 +10,52 @@
 
 **以下命令在要保护的 Linux 服务器上执行。**本地 Windows 目录只是源码仓库，不是安装目标。服务器必须已经安装并正常运行 OpenSSH，并有 systemd 或 OpenRC。
 
-已经安装 `curl` 时，用 root 执行这一行：
+**所有支持的 Linux 系统使用同一条命令，直接使用本仓库地址。用 root 整行照抄，无需修改参数：**
 
 ```sh
-sh -c 'set -eu; f=$(mktemp /tmp/fanghu-install.XXXXXXXX); trap "rm -f -- \"$f\"" EXIT; curl --proto "=https" --tlsv1.2 -fsSL --retry 3 https://raw.githubusercontent.com/a06342637/fanghu/v1.0.0/install.sh -o "$f"; sh "$f"'
+sh -c 'url=https://raw.githubusercontent.com/a06342637/fanghu/main/install.sh; script=$(curl -fsSL "$url") || script=$(wget -qO- "$url") || { echo "下载失败，请检查网络及 curl/wget。" >&2; exit 1; }; exec sh -c "$script"'
 ```
+
+这行命令先尝试 curl，失败时自动尝试 wget；只在完整下载成功后执行。脚本先下载到内存，命令里没有临时文件名、`XXXXXXXX` 或需要手动填写的仓库地址。服务器需要至少有 curl、wget 中的一种，并能访问 GitHub。
 
 使用已配置免密 sudo 的普通用户：
 
 ```sh
-sudo -n sh -c 'set -eu; f=$(mktemp /tmp/fanghu-install.XXXXXXXX); trap "rm -f -- \"$f\"" EXIT; curl --proto "=https" --tlsv1.2 -fsSL --retry 3 https://raw.githubusercontent.com/a06342637/fanghu/v1.0.0/install.sh -o "$f"; sh "$f"'
+sudo -n sh -c 'url=https://raw.githubusercontent.com/a06342637/fanghu/main/install.sh; script=$(curl -fsSL "$url") || script=$(wget -qO- "$url") || { echo "下载失败，请检查网络及 curl/wget。" >&2; exit 1; }; exec sh -c "$script"'
 ```
 
-`sudo -n` 不会等待输入密码，权限不足时直接退出。没有免密 sudo 时，请先使用已有的管理员方式进入 root 账户。
+`sudo -n` 不会等待输入密码，权限不足时直接退出；没有免密 sudo 时先使用管理员方式进入 root。
 
-安装器先下载完整代码，再核对内置的 SHA-256，校验通过后执行。不会使用 `curl | sh` 边下载边执行。安装会获取系统依赖包，请确保能够访问发行版软件源、GitHub，以及 RHEL 系使用的 EPEL。
+### 自动识别服务器
 
-### 不同服务器的一键命令
+运行后会用中文显示本机发行版、版本、CPU 架构、包管理器、启动方式和 SSH 服务状态。例如：
 
-以下命令均用 **root** 执行，包含下载工具的安装；后续防护安装会自动识别发行版。
-
-**Ubuntu / Debian：**
-
-```sh
-sh -c 'set -eu; export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l; apt-get update; apt-get -y -o Dpkg::Options::=--force-confold install ca-certificates curl; f=$(mktemp /tmp/fanghu-install.XXXXXXXX); trap "rm -f -- \"$f\"" EXIT; curl --proto "=https" --tlsv1.2 -fsSL --retry 3 https://raw.githubusercontent.com/a06342637/fanghu/v1.0.0/install.sh -o "$f"; sh "$f"'
+```text
+系统识别：ubuntu 24.04；架构：x86_64。
+自动选择：包管理器 apt-get；启动方式 systemd；SSH 服务运行正常。
+正在准备 fanghu 1.0.1，系统：ubuntu，全程无需交互……
 ```
 
-**Rocky / AlmaLinux / RHEL / CentOS Stream / Fedora：**
+Ubuntu/Debian 自动使用 apt；RHEL/Rocky/AlmaLinux/CentOS Stream/Fedora 自动使用 dnf 或 yum；openSUSE 自动使用 zypper；Alpine 自动使用 apk。无需自己选择系统命令。安装器会自动准备 Python、Fail2ban、防火墙、curl 和证书等依赖，并复用可用的 curl-minimal。
 
-```sh
-sh -c 'set -eu; if command -v dnf >/dev/null 2>&1; then pm=dnf; else pm=yum; fi; "$pm" -y install ca-certificates; if ! command -v curl >/dev/null 2>&1; then "$pm" -y install curl; fi; f=$(mktemp /tmp/fanghu-install.XXXXXXXX); trap "rm -f -- \"$f\"" EXIT; curl --proto "=https" --tlsv1.2 -fsSL --retry 3 https://raw.githubusercontent.com/a06342637/fanghu/v1.0.0/install.sh -o "$f"; sh "$f"'
-```
+系统或启动方式不支持、SSH 没有运行时，会提前用中文提示失败。Alpine 需要启用官方 community 软件源，并运行 OpenRC、OpenSSH 和认证日志服务。
 
-**openSUSE Leap / Tumbleweed：**
-
-```sh
-sh -c 'set -eu; zypper --non-interactive install ca-certificates curl; f=$(mktemp /tmp/fanghu-install.XXXXXXXX); trap "rm -f -- \"$f\"" EXIT; curl --proto "=https" --tlsv1.2 -fsSL --retry 3 https://raw.githubusercontent.com/a06342637/fanghu/v1.0.0/install.sh -o "$f"; sh "$f"'
-```
-
-**Alpine Linux：**
-
-```sh
-sh -c 'set -eu; apk add ca-certificates curl; f=$(mktemp /tmp/fanghu-install.XXXXXXXX); trap "rm -f -- \"$f\"" EXIT; curl --proto "=https" --tlsv1.2 -fsSL --retry 3 https://raw.githubusercontent.com/a06342637/fanghu/v1.0.0/install.sh -o "$f"; sh "$f"'
-```
-
-Alpine 需要启用官方 `community` 软件源，并正常运行 OpenRC、OpenSSH 和认证日志服务。若仅有 BusyBox `wget`，也可下载完整安装器：
-
-```sh
-sh -c 'set -eu; f=$(mktemp /tmp/fanghu-install.XXXXXXXX); trap "rm -f -- \"$f\"" EXIT; wget -q https://raw.githubusercontent.com/a06342637/fanghu/v1.0.0/install.sh -O "$f"; sh "$f"'
-```
+安装器从本仓库取得固定版本的管理程序并校验内置 SHA-256。`main/install.sh` 是最新安装入口，内部版本及哈希匹配后才执行管理程序。若希望使用固定版本，将入口 URL 中的 `main` 改为 `v1.0.1` 即可。
 
 ### 下载后安装、指定白名单
 
 也可以先下载固定版本，查看代码后安装：
 
 ```sh
-git clone --branch v1.0.0 https://github.com/a06342637/fanghu.git
+git clone --branch v1.0.1 https://github.com/a06342637/fanghu.git
 cd fanghu
 FANGHU_SOURCE_DIR="$PWD" sh install.sh
+```
+
+进入上面的源码目录后，可先检查服务器基础安装条件（不安装依赖、不修改防护配置）：
+
+```sh
+sh install.sh --check
 ```
 
 建议将固定管理出口 IP 加入白名单。对已完整下载的安装器使用：
@@ -162,7 +150,7 @@ sudo -n fanghu uninstall
 
 使用仍受维护、提供 OpenSSH 和 Fail2ban 的版本。不支持无 init 的普通 Docker 容器、Dropbear、CentOS 7、Amazon Linux、SLES 或 Windows；安装器发现不支持的发行版会提前退出。没有 IPv6 防火墙能力时不会静默宣称双栈防护成功。云防火墙与其他软件重置本机规则后，应运行 `fanghu doctor` 检查。
 
-重复执行安装器会重新验证及安装，不重复创建服务。升级使用新的固定发布版本安装器；不要混用不同版本的安装器与源码。已有安装不支持直接切换防火墙后端，需先卸载再重新安装。
+重复执行安装器会重新验证及安装，不重复创建服务。升级可重新执行上面的统一命令，或使用新的固定发布版本安装器；不要混用不同版本的安装器与源码。已有安装不支持直接切换防火墙后端，需先卸载再重新安装。
 
 目录布局：
 

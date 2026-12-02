@@ -19,7 +19,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 BASE = Path("/etc/fanghu")
 CFG = BASE / "fail2ban"
 DATA = Path("/var/lib/fanghu")

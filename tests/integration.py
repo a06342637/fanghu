@@ -205,6 +205,10 @@ def native_tests():
     config = "Port 22222\nListenAddress 198.18.0.1\nListenAddress fd42:fa::1\nPasswordAuthentication yes\nUsePAM yes\n"
     Path("/etc/ssh/sshd_config").write_text(config)
     fh.run(["systemctl", "restart", "ssh"])
+    # System detection must be read-only, with no install lock/dependencies/config.
+    checked = fh.run(["sh", "install.sh", "--check"]).stdout
+    assert "系统识别：ubuntu" in checked and "检查通过" in checked, checked
+    assert not fh.MANIFEST.exists() and not Path("/run/fanghu-bootstrap.lock").exists()
     # Bootstrap tested with its real package detection, checksum, and systemd startup.
     env = dict(os.environ, FANGHU_SOURCE_DIR=str(Path(__file__).resolve().parents[1]))
     subprocess.run(["sh", "install.sh", "--firewall", args.firewall], env=env, check=True)

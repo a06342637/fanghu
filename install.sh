@@ -4,13 +4,15 @@ set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin
 export PATH
 umask 077
-VERSION=1.0.0
+VERSION=1.0.1
 # Updated by tools/sync_hash.py before each release.
-ENGINE_SHA256=7775f79e7181e420e7ca96c5194e02e4b954b1f2d1ab0ba40bcead274a338db3
+ENGINE_SHA256=a33ebaed80aadcf5f65234c86651dc43f67727c0aa28c50ac18bae8ae1685cd6
 SOURCE_URL="https://raw.githubusercontent.com/a06342637/fanghu/v${VERSION}/src/fanghu.py"
 workdir=''
 bootstrap_locked=0
 success=0
+operation=安装
+if [ "${1:-}" = --check ]; then operation=检查; fi
 cleanup() {
     result=$?
     trap - EXIT HUP INT TERM
@@ -20,7 +22,7 @@ cleanup() {
     fi
     if [ "$bootstrap_locked" -eq 1 ]; then rmdir /run/fanghu-bootstrap.lock 2>/dev/null || true; fi
     if [ "$success" -ne 1 ]; then
-        printf '\n安装未完成：请检查以上错误，修复后可重新执行。\n' >&2
+        printf '\n%s未完成：请检查以上错误，修复后可重新执行。\n' "$operation" >&2
         printf '不会因下载失败执行不完整代码；日志和恢复方式见 README。\n' >&2
         [ "$result" -ne 0 ] || result=1
     fi
@@ -28,9 +30,13 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' HUP INT TERM
-die() { printf '\n安装失败：%s\n' "$*" >&2; exit 1; }
+die() { printf '\n%s失败：%s\n' "$operation" "$*" >&2; exit 1; }
 [ "$(uname -s)" = Linux ] || die '仅支持 Linux 服务器。'
-[ "$(id -u)" -eq 0 ] || die '需要 root 权限；请使用 root 账户或 sudo -n。'
+if [ "$operation" = 安装 ]; then
+    [ "$(id -u)" -eq 0 ] || die '需要 root 权限；请使用 root 账户或 sudo -n。'
+else
+    [ "$#" -eq 1 ] || die '--check 不接受其他参数。'
+fi
 [ -f /etc/os-release ] || die '无法识别服务器发行版。'
 # Parse only the ID field; do not source/execute an OS metadata file.
 os_id=$(sed -n 's/^ID=//p' /etc/os-release | head -n 1 | tr -d '"')
@@ -41,10 +47,33 @@ case "$os_id" in
     alpine) manager=apk ;;
     *) die "暂不支持的发行版：$os_id；不执行系统修改。" ;;
 esac
+os_version=$(sed -n 's/^VERSION_ID=//p' /etc/os-release | head -n 1 | tr -d '"')
+if [ "$manager" = dnf ] && [ "$os_id" != fedora ]; then
+    case "$os_version" in 8|8.*|9|9.*|10|10.*) ;; *) die 'RHEL 系仅支持 8、9、10。';; esac
+fi
+if [ -d /run/systemd/system ]; then
+    init_kind=systemd
+    systemctl is-active --quiet ssh || systemctl is-active --quiet sshd || die '没有正在运行的 SSH 服务，请先正常配置并启动 OpenSSH。'
+elif command -v rc-service >/dev/null 2>&1; then
+    init_kind=OpenRC
+    rc-service sshd status >/dev/null 2>&1 || rc-service ssh status >/dev/null 2>&1 || die '没有正在运行的 SSH 服务，请先正常配置并启动 OpenSSH。'
+else
+    die '需要正常运行的 systemd 或 OpenRC，不支持普通无 init 容器。'
+fi
+command -v sshd >/dev/null 2>&1 || die '未安装 OpenSSH 服务端，请先配置可正常登录的 SSH。'
+package_name=$manager
+if [ "$manager" = apt ]; then package_name=apt-get; fi
+if [ "$manager" = dnf ] && ! command -v dnf >/dev/null 2>&1; then package_name=yum; fi
+command -v "$package_name" >/dev/null 2>&1 || die "缺少系统包管理器：$package_name。"
+printf '系统识别：%s %s；架构：%s。\n' "$os_id" "${os_version:-未知版本}" "$(uname -m)"
+printf '自动选择：包管理器 %s；启动方式 %s；SSH 服务运行正常。\n' "$package_name" "$init_kind"
+if [ "$operation" = 检查 ]; then
+    success=1
+    printf '检查通过：本机基础安装条件符合要求，安装时将自动选择对应方案。\n'
+    exit 0
+fi
 mkdir /run/fanghu-bootstrap.lock 2>/dev/null || die '已有安装程序正在运行；若上次被强制终止，请确认没有安装进程后删除 /run/fanghu-bootstrap.lock 空目录。'
 bootstrap_locked=1
-[ -d /run/systemd/system ] || command -v rc-service >/dev/null 2>&1 || die '需要正常运行的 systemd 或 OpenRC，不支持普通无 init 容器。'
-command -v sshd >/dev/null 2>&1 || die '未安装 OpenSSH 服务端，请先配置可正常登录的 SSH。'
 printf '正在准备 fanghu %s，系统：%s，全程无需交互……\n' "$VERSION" "$os_id"
 
 install_packages() {
