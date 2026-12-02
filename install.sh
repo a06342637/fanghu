@@ -6,7 +6,7 @@ export PATH
 umask 077
 VERSION=1.0.0
 # Updated by tools/sync_hash.py before each release.
-ENGINE_SHA256=d65a2ce2a4cc651d4616cd6af579428e626148e86174ae8c56db5534c67305aa
+ENGINE_SHA256=7775f79e7181e420e7ca96c5194e02e4b954b1f2d1ab0ba40bcead274a338db3
 SOURCE_URL="https://raw.githubusercontent.com/a06342637/fanghu/v${VERSION}/src/fanghu.py"
 workdir=''
 bootstrap_locked=0

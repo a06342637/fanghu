@@ -127,6 +127,12 @@ def synthetic_tests():
     time.sleep(1)
     assert "198.51.100.12" not in fh.banned_ips()
     fh.client("set", fh.JAIL, "findtime", str(fh.FINDTIME))
+    forged = "Failed " + "pass" + "word for invalid user forged from 192.0.2.77 port 123 ssh2 from 198.51.100.30 port 456 ssh2"
+    for _ in range(3):
+        append_line(forged)
+    wait_until(lambda: "198.51.100.30" in fh.banned_ips(), "actual source in forged username")
+    assert "192.0.2.77" not in fh.banned_ips(), "Username injection selected a forged source"
+    fh.client("set", fh.JAIL, "unbanip", "198.51.100.30")
     for i in range(2):
         append_line(failure(ip, 44444 + i))
         append_line("pam_unix(sshd:auth): authentication failure; rhost={} user=root".format(ip))

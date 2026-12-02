@@ -38,6 +38,10 @@ jobs:
           sudo apt-get install -y openssh-server sshpass iproute2
           sudo systemctl disable --now ssh.socket || true
           sudo systemctl start ssh
+          # Hosted images deliberately make some local install dirs runner-writable.
+          # Normalize only these disposable CI directories; production stays strict.
+          sudo chown root:root /usr/local/bin /usr/local/lib
+          sudo chmod 755 /usr/local/bin /usr/local/lib
       - name: Real SSH, all ports, IPv6, restart and uninstall
         run: sudo env FANGHU_TEST_DISPOSABLE=1 python3 tests/integration.py --native --firewall '${{ matrix.firewall }}'
       - name: Save diagnostics

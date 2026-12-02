@@ -117,10 +117,15 @@ def lock(name):
         st = os.fstat(fd)
         if st.st_uid != 0 or not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077:
             raise Error("锁文件权限不安全")
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise Error("另一个操作正在运行，请稍后重试")
+        deadline = time.monotonic() + (20 if name == "firewall.lock" else 0)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise Error("另一个操作正在运行，请稍后重试")
+                time.sleep(0.05)
         yield
     finally:
         os.close(fd)
@@ -221,11 +226,24 @@ def nft_description():
         chains, sets, rules = [], [], []
         for obj in objects:
             if "chain" in obj:
-                chains.append(obj["chain"]["name"])
+                chain = obj["chain"]
+                if chain.get("type") != "filter" or chain.get("hook") != "input" or chain.get("prio") != -10 or chain.get("policy") != "accept":
+                    raise ValueError("链的挂载点已改变")
+                chains.append(chain["name"])
             elif "set" in obj:
-                sets.append(obj["set"]["name"])
+                entry = obj["set"]
+                if entry.get("type") != {"ban4": "ipv4_addr", "ban6": "ipv6_addr"}.get(entry["name"]):
+                    raise ValueError("地址集合类型已改变")
+                sets.append(entry["name"])
             elif "rule" in obj:
-                rules.append(obj["rule"].get("comment"))
+                rule = obj["rule"]
+                marker = rule.get("comment")
+                family = {"fanghu-managed-ipv4": "ip", "fanghu-managed-ipv6": "ip6"}.get(marker)
+                target = {"ip": "@ban4", "ip6": "@ban6"}.get(family)
+                expected = [{"match": {"op": "==", "left": {"payload": {"protocol": family, "field": "saddr"}}, "right": target}}, {"drop": None}]
+                if rule.get("chain") != "fanghu_input" or rule.get("expr") != expected:
+                    raise ValueError("阻断规则已改变")
+                rules.append(marker)
             elif not any(k in obj for k in ("metainfo", "table", "element")):
                 raise ValueError("存在未知对象")
         if chains != ["fanghu_input"] or sorted(sets) != ["ban4", "ban6"] or sorted(rules) != ["fanghu-managed-ipv4", "fanghu-managed-ipv6"]:
@@ -308,6 +326,9 @@ def firewall(operation, value=None):
                 elif operation == "check":
                     if not linked:
                         raise Error("防火墙链未加载：" + chain)
+                    input_rules = [line for line in run([tool, "-w", "5", "-S", "INPUT"]).stdout.splitlines() if line.startswith("-A INPUT ")]
+                    if not input_rules or input_rules[0] != "-A " + " ".join(jump):
+                        raise Error("本工具链前存在其他 INPUT 规则，可能绕过封禁：" + chain)
                 elif operation == "stop":
                     if present:
                         if linked:
@@ -638,6 +659,7 @@ def list_bans():
 
 def allow_change(operation, value):
     net = address(value, True)
+    runtime_value = str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net)
     with lock("management.lock"):
         manifest = read_manifest()
         protected = ("127.0.0.0/8", "::1/128")
@@ -645,24 +667,34 @@ def allow_change(operation, value):
             raise Error("不能删除回环地址白名单")
         previous = snapshot([MANIFEST, CFG / "jail.conf"])
         values = manifest["allow"]
+        if (operation == "add" and str(net) in values) or (operation == "remove" and str(net) not in values):
+            print("白名单无需变更：{}".format(net))
+            return
         if operation == "add" and str(net) not in values:
             values.append(str(net))
         elif operation == "remove" and str(net) in values:
             values.remove(str(net))
+        runtime_applied = False
         try:
             manifest["hashes"][str(CFG / "jail.conf")] = hashlib.sha256(config_text(manifest).encode("utf-8")).hexdigest()
             save_manifest(manifest)
             atomic_write(CFG / "jail.conf", config_text(manifest))
             client("-t")
-            client("set", JAIL, "addignoreip" if operation == "add" else "delignoreip", str(net))
+            client("set", JAIL, "addignoreip" if operation == "add" else "delignoreip", runtime_value)
+            runtime_applied = True
             if operation == "add":
                 for ip in banned_ips():
                     parsed = address(ip)
                     if parsed.version == net.version and parsed in net:
                         client("set", JAIL, "unbanip", ip)
-        except Exception:
-            restore(previous)
-            raise
+        except Exception as exc:
+            errors = restore(previous)
+            if runtime_applied:
+                try:
+                    client("set", JAIL, "delignoreip" if operation == "add" else "addignoreip", runtime_value)
+                except Error as revert_exc:
+                    errors.append(str(revert_exc))
+            raise Error("白名单更新失败：{}；回滚结果：{}".format(exc, "；".join(errors) if errors else "配置与运行规则已恢复"))
         print("白名单已{}：{}".format("添加" if operation == "add" else "移除", net))
 
 
