@@ -99,7 +99,7 @@ sh install.sh --firewall iptables
 白名单：127.0.0.0/8、::1/128
 查看状态：fanghu status  |  封禁列表：fanghu list  |  手动解封：fanghu unban <IP>
 一键卸载：fanghu uninstall  |  完整检查：fanghu doctor
-日志：/var/log/fanghu/；SSH 备份：/var/backups/fanghu/。
+日志：/var/lib/fanghu-logs/；SSH 备份：/var/backups/fanghu/。
 ```
 
 实际会显示所选后端、日志和白名单。软件源、Fail2ban 等第三方程序的原始输出可能是英文，安装器最后提供中文结果。失败返回非零退出码，不显示“安装成功”。
@@ -121,7 +121,7 @@ sh install.sh --firewall iptables
 
 规则是 **10 分钟内累计 3 次**，并非必须连续失败。中间成功登录不会清零之前的失败。同一 IP 的不同账号合并计数。只统计 OpenSSH 最终密码认证失败日志，不把对应 PAM、无效用户名、断连日志再次算作错误；公钥失败不计入。
 
-48 小时从触发封禁时起计算，不递增；重启恢复剩余封禁时间，不重新开始 48 小时。生效范围是本机 INPUT 入站流量，包括现有连接的后续入站数据包；转发到容器的 FORWARD 流量及出站流量不在本工具范围内。
+文件日志在运行中延迟写入时，Fail2ban 按观察到事件的时间处理，因此应保持服务器时间及日志服务正常。48 小时从触发封禁时起计算，不递增；重启恢复剩余封禁时间，不重新开始 48 小时。生效范围是本机 INPUT 入站流量，包括现有连接的后续入站数据包；转发到容器的 FORWARD 流量及出站流量不在本工具范围内。
 
 系统中已有的 Fail2ban、防火墙或云安全规则会继续生效，可能实施更严格的限制。`fanghu doctor` 会提示另外运行的默认 Fail2ban 实例。不要用正在登录服务器的唯一出口 IP 测试封禁。
 
@@ -137,7 +137,7 @@ fanghu uninstall
 sudo -n fanghu uninstall
 ```
 
-卸载会停止独立服务、取消开机启动、解除自身封禁并撤销 SSH 附加配置；不清空其他防火墙规则，不自动卸载共享依赖。日志和 SSH 备份保留在 `/var/log/fanghu/`、`/var/backups/fanghu/`。管理员后来添加或修改的文件会保留并在中文结果中列出。
+卸载会停止独立服务、取消开机启动、解除自身封禁并撤销 SSH 附加配置；不清空其他防火墙规则，不自动卸载共享依赖。日志和 SSH 备份保留在 `/var/lib/fanghu-logs/`、`/var/backups/fanghu/`。管理员后来添加或修改的文件会保留并在中文结果中列出。
 
 若被误封，请通过云厂商网页控制台/VNC/串口控制台进入服务器，再执行 `fanghu unban <你的公网IP>`，或加入白名单。家庭、公司、VPN 等共享出口 IP 被封时，同一出口的其他用户也会受到影响。
 
@@ -173,7 +173,7 @@ sudo -n fanghu uninstall
 | `/etc/fanghu/` | 独立 Fail2ban 与 SSH 附加配置 |
 | `/var/lib/fanghu/` | 安装记录与封禁数据库 |
 | `/run/fanghu/` | 私有 socket、PID、操作锁 |
-| `/var/log/fanghu/` | 日志，logrotate 每周轮转，保留 8 份 |
+| `/var/lib/fanghu-logs/` | 日志，logrotate 每周轮转，保留 8 份 |
 | `/var/backups/fanghu/` | 安装前 SSH 配置备份 |
 
 ## 代码安全与测试
@@ -183,7 +183,7 @@ sudo -n fanghu uninstall
 - 防火墙有独立命名空间，发现同名外部规则时拒绝接管；清理范围受安装记录和固定目录约束。
 - 修改 SSH 前备份、加载前验证；保留登录方式和端口，不通过修改密码实现防护。
 - 源码哈希固定在安装器中，可检查下载完整性。哈希不能替代对仓库和发布版本的信任；可先查看固定版本代码再运行。
-- 日志不主动记录密码或密钥；OpenSSH 自身可能记录账号、来源 IP 和公钥指纹，日志目录仅 root 可访问。
+- 日志不主动记录密码或密钥；OpenSSH 自身可能记录账号、来源 IP 和公钥指纹，日志存放在 /var/lib/fanghu-logs 私有目录，避免 /var/log 常见的日志组写权限，目录仅 root 可访问。
 
 GitHub Actions 检查脚本语法、源码哈希、输入安全，并在 Ubuntu 原生 systemd 环境验证真实 SSH 第三次失败、其他端口阻断、IPv6、自动解封、重启恢复和卸载。在多个发行版容器中使用真实 SSH、Fail2ban 和防火墙验证日志计数、日志轮转、重复安装和失败回滚；容器测试替代 init 操作，不等同于每种发行版的真实开机测试。
 
@@ -196,4 +196,4 @@ shellcheck install.sh
 python3 -m unittest discover -s tests -p test_security.py -v
 ```
 
-**不要在生产服务器运行 `tests/integration.py`**：该测试会改写 SSH 配置、建立测试用户和网络命名空间，仅适用于显式标记的临时 CI 环境。
+**不要在生产服务器运行 `tests/integration.py`**：该测试会改写 SSH 配置、设置临时 CI 账号密码并建立网络命名空间，仅适用于显式标记的临时 CI 环境。

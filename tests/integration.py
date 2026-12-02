@@ -117,14 +117,16 @@ def verify_regex():
 
 def synthetic_tests():
     ip = "198.51.100.11"
-    # Older-than-window failures must not combine with a current failure.
-    old = (datetime.datetime.now() - datetime.timedelta(minutes=11)).strftime("%b %d %H:%M:%S")
-    with open(logpath, "a") as stream:
-        for _ in range(2):
-            stream.write("{} ci sshd[12001]: {}\n".format(old, failure("198.51.100.12")))
+    # Exercise actual elapsed time with a short live-only window. In operation
+    # Fail2ban intentionally treats newly appended delayed entries as happening now.
+    fh.client("set", fh.JAIL, "findtime", "2")
+    for _ in range(2):
+        append_line(failure("198.51.100.12"))
+    time.sleep(4)
     append_line(failure("198.51.100.12"))
     time.sleep(1)
     assert "198.51.100.12" not in fh.banned_ips()
+    fh.client("set", fh.JAIL, "findtime", str(fh.FINDTIME))
     for i in range(2):
         append_line(failure(ip, 44444 + i))
         append_line("pam_unix(sshd:auth): authentication failure; rhost={} user=root".format(ip))
@@ -192,8 +194,8 @@ def native_tests():
                     ["ip", "netns", "exec", "fh-ci-client", "ip", "link", "set", "fh-ci-peer", "up"],
                     ["ip", "netns", "exec", "fh-ci-client", "ip", "link", "set", "lo", "up"]):
         fh.run(command)
-    fh.run(["useradd", "-m", "-s", "/bin/sh", "fanghu-ci"])
-    fh.run(["chpasswd"], input_text="fanghu-ci:Ci-login-7391\n")
+    fh.run(["id", "runner"])
+    fh.run(["chpasswd"], input_text="runner:Ci-login-7391\n")
     config = "Port 22222\nListenAddress 198.18.0.1\nListenAddress fd42:fa::1\nPasswordAuthentication yes\nUsePAM yes\n"
     Path("/etc/ssh/sshd_config").write_text(config)
     fh.run(["systemctl", "restart", "ssh"])
@@ -206,7 +208,7 @@ def native_tests():
     service = fh.Service()
     def attempt(host, correct=False):
         attempt_env = dict(env, SSHPASS="Ci-login-7391" if correct else "incorrect-ci-login")
-        return subprocess.run(["ip", "netns", "exec", "fh-ci-client", "sshpass", "-e", "ssh", "-p", "22222", "-o", "ConnectTimeout=3", "-o", "ConnectionAttempts=1", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "PreferredAuthentications=" + "pass" + "word", "-o", "PubkeyAuthentication=no", "-o", "NumberOfPasswordPrompts=1", "fanghu-ci@" + host, "true"], env=attempt_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+        return subprocess.run(["ip", "netns", "exec", "fh-ci-client", "sshpass", "-e", "ssh", "-p", "22222", "-o", "ConnectTimeout=3", "-o", "ConnectionAttempts=1", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "PreferredAuthentications=" + "pass" + "word", "-o", "PubkeyAuthentication=no", "-o", "NumberOfPasswordPrompts=1", "runner@" + host, "true"], env=attempt_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
     http = subprocess.Popen([sys.executable, "-m", "http.server", "22223", "--bind", "198.18.0.1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     processes.append(http)
     def connects():
@@ -276,7 +278,7 @@ finally:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 process.kill()
-    for filename in ("/var/log/fanghu/fail2ban.log", "/var/log/fanghu-ci-daemon.log", logpath):
+    for filename in ("/var/lib/fanghu-logs/fail2ban.log", "/var/log/fanghu-ci-daemon.log", logpath):
         if Path(filename).exists():
             print("--- " + filename + " ---")
             print(Path(filename).read_text(errors="replace")[-16000:])

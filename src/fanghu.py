@@ -23,7 +23,7 @@ VERSION = "1.0.0"
 BASE = Path("/etc/fanghu")
 CFG = BASE / "fail2ban"
 DATA = Path("/var/lib/fanghu")
-LOG = Path("/var/log/fanghu")
+LOG = Path("/var/lib/fanghu-logs")
 RUN = Path("/run/fanghu")
 LIB = Path("/usr/local/lib/fanghu")
 BACKUP = Path("/var/backups/fanghu")
@@ -399,7 +399,7 @@ def templates(manifest):
                    "actioncheck = {0} check\nactionflush = {0} flush\n"
                    "actionban = {0} ban <ip>\nactionunban = {0} unban <ip>\n"
                    "[Init]\nactionstart_on_demand = false\ntimeout = 30\n".format(command))
-    main_text = ("[DEFAULT]\nloglevel = INFO\nlogtarget = /var/log/fanghu/fail2ban.log\n"
+    main_text = ("[DEFAULT]\nloglevel = INFO\nlogtarget = /var/lib/fanghu-logs/fail2ban.log\n"
                  "socket = /run/fanghu/fail2ban.sock\npidfile = /run/fanghu/fail2ban.pid\n"
                  "dbfile = /var/lib/fanghu/fail2ban.sqlite3\ndbpurgeage = 604800\n"
                  "dbmaxmatches = 3\nallowipv6 = yes\n[Definition]\n[Thread]\n")
@@ -420,14 +420,14 @@ def templates(manifest):
         service_text = ("#!/sbin/openrc-run\nname=\"fanghu\"\ndescription=\"SSH authentication protection\"\n"
                         "supervisor=\"supervise-daemon\"\ncommand=\"{}\"\n"
                         "command_args=\"-xf {} start\"\nrespawn_delay=5\nrespawn_max=0\n"
-                        "output_log=\"/var/log/fanghu/service.log\"\nerror_log=\"/var/log/fanghu/service.log\"\n"
+                        "output_log=\"/var/lib/fanghu-logs/service.log\"\nerror_log=\"/var/lib/fanghu-logs/service.log\"\n"
                         "depend() {{ need net; after firewall; }}\n"
                         "start_pre() {{ checkpath -d -m 0700 /run/fanghu; {} prepare; }}\n"
                         "stop_post() {{ {} stop; }}\n".format(f2b_server, args, command, command))
         unit_mode = 0o755
     common = Path("/etc/fail2ban/filter.d/common.conf")
     safe_file(common, True)
-    logrotate = ("/var/log/fanghu/*.log {{\n  weekly\n  rotate 8\n  compress\n  delaycompress\n"
+    logrotate = ("/var/lib/fanghu-logs/*.log {{\n  weekly\n  rotate 8\n  compress\n  delaycompress\n"
                  "  missingok\n  notifempty\n  create 0600 root root\n  sharedscripts\n"
                  "  postrotate\n    {} -c /etc/fanghu/fail2ban -s /run/fanghu/fail2ban.sock flushlogs >/dev/null 2>&1 || true\n"
                  "  endscript\n}}\n".format(f2b_client))
@@ -536,9 +536,10 @@ def install(args):
         previous_active = service.active("fanghu") if existing else False
         previous_enabled = service.enabled("fanghu") if existing else False
         trusted_dir(BACKUP)
-        backup_name = datetime.datetime.utcnow().strftime("sshd-%Y%m%dT%H%M%S-") + str(os.getpid()) + ".conf"
+        backup_name = datetime.datetime.now(datetime.timezone.utc).strftime("sshd-%Y%m%dT%H%M%S-") + str(os.getpid()) + ".conf"
         atomic_write(BACKUP / backup_name, old[ssh_path][0])
         print("正在配置独立防护服务，请稍候……", flush=True)
+        service_touched = False
         try:
             for path in (BASE, DATA, LOG, LIB):
                 trusted_dir(path)
@@ -552,6 +553,7 @@ def install(args):
             run(["sshd", "-t", "-f", ssh_path])
             client("-t")
             service.refresh()
+            service_touched = True
             if existing and previous_active:
                 service.command("stop")
             service.command("enable")
@@ -564,15 +566,17 @@ def install(args):
             service.command("reload", ssh_name)
         except (Exception, KeyboardInterrupt) as exc:
             errors = []
-            try:
-                service.command("stop")
-            except Exception as stop_exc:
-                errors.append(str(stop_exc))
-            try:
-                firewall("stop")
-            except Exception as fw_exc:
-                errors.append(str(fw_exc))
-            if not previous_enabled:
+            if service_touched:
+                try:
+                    service.command("stop")
+                except Exception as stop_exc:
+                    errors.append(str(stop_exc))
+            if MANIFEST.exists():
+                try:
+                    firewall("stop")
+                except Exception as fw_exc:
+                    errors.append(str(fw_exc))
+            if service_touched and not previous_enabled:
                 try:
                     service.command("disable")
                 except Exception as disable_exc:
@@ -593,14 +597,14 @@ def install(args):
             except Exception as recovery_exc:
                 errors.append(str(recovery_exc))
             details = "；".join(errors) if errors else "本次文件及规则修改已撤销"
-            raise Error("安装失败：{}\n回滚结果：{}\n日志：/var/log/fanghu/；SSH 备份：{}".format(exc, details, BACKUP))
+            raise Error("安装失败：{}\n回滚结果：{}\n日志：/var/lib/fanghu-logs/；SSH 备份：{}".format(exc, details, BACKUP))
         print("\n安装成功：fanghu 防护服务正在运行，已设置开机启动。")
         print("防护规则：同一 IP 在 10 分钟内累计 3 次密码失败，封禁全部入站访问 48 小时。")
         print("地址支持：IPv4、IPv6；防火墙：{}；日志来源：{}。".format(manifest["firewall"], manifest["logpath"] or "systemd journal"))
         print("白名单：{}".format("、".join(manifest["allow"])))
         print("查看状态：fanghu status  |  封禁列表：fanghu list  |  手动解封：fanghu unban <IP>")
         print("一键卸载：fanghu uninstall  |  完整检查：fanghu doctor")
-        print("日志：/var/log/fanghu/；SSH 备份：/var/backups/fanghu/。")
+        print("日志：/var/lib/fanghu-logs/；SSH 备份：/var/backups/fanghu/。")
 
 
 def banned_ips():
@@ -747,7 +751,7 @@ def uninstall():
         service.refresh()
         # Keep /run/fanghu (the held lock), audit logs and backups. No dependency autoremove.
         print("\n卸载完成：防护服务及开机启动已移除，本工具封禁已解除，SSH 附加设置已撤销。")
-        print("日志和备份已保留：/var/log/fanghu/、/var/backups/fanghu/；共享依赖包已保留。")
+        print("日志和备份已保留：/var/lib/fanghu-logs/、/var/backups/fanghu/；共享依赖包已保留。")
         if retained:
             print("以下文件已被管理员修改，为避免误删而保留，请检查：" + "、".join(retained))
 
@@ -800,7 +804,7 @@ def main():
             print("检查通过：防护服务运行正常，开机启动已启用，防火墙规则已加载。")
             print("规则：10 分钟内 3 次密码失败 → 全部入站访问封禁 48 小时；支持 IPv4、IPv6。")
             print("白名单：" + "、".join(manifest["allow"]))
-            print("日志：" + (manifest["logpath"] or "systemd journal") + "；防护日志：/var/log/fanghu/")
+            print("日志：" + (manifest["logpath"] or "systemd journal") + "；防护日志：/var/lib/fanghu-logs/")
             other = run(["fail2ban-client", "ping"], check=False)
             if other.returncode == 0:
                 print("提示：系统另有 Fail2ban 实例，已有策略可能叠加更严格的封禁。")
@@ -818,7 +822,7 @@ def main():
         return 0
     except (Error, OSError, ValueError, sqlite3.Error) as exc:
         print("\n操作失败：{}".format(exc), file=sys.stderr)
-        print("请检查 /var/log/fanghu/；SSH 备份位于 /var/backups/fanghu/。", file=sys.stderr)
+        print("请检查 /var/lib/fanghu-logs/；SSH 备份位于 /var/backups/fanghu/。", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print("\n操作已中断，请运行 fanghu doctor 检查状态。", file=sys.stderr)

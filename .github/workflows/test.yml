@@ -1,6 +1,7 @@
 name: Linux protection tests
 on:
   push:
+    branches: ['**']
   pull_request:
   workflow_dispatch:
 
@@ -44,7 +45,7 @@ jobs:
         run: |
           mkdir -p test-results
           sudo journalctl -u fanghu --no-pager > test-results/service.log || true
-          sudo cp -r /var/log/fanghu test-results/ 2>/dev/null || true
+          sudo cp -r /var/lib/fanghu-logs test-results/ 2>/dev/null || true
           sudo chmod -R a+rX test-results
       - uses: actions/upload-artifact@v4
         if: always()
@@ -62,45 +63,35 @@ jobs:
           - name: Ubuntu
             image: ubuntu:24.04
             service: systemd
-            packages: apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 fail2ban nftables iptables openssh-server logrotate
           - name: Debian
             image: debian:13
             service: systemd
-            packages: apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 fail2ban nftables iptables openssh-server logrotate
           - name: Rocky
             image: rockylinux:9
             service: systemd
-            packages: dnf -y install epel-release && dnf -y install python3 fail2ban nftables iptables openssh-server logrotate
           - name: AlmaLinux8
             image: almalinux:8
             service: systemd
-            packages: dnf -y install epel-release && dnf -y install python3 fail2ban nftables iptables openssh-server logrotate
           - name: AlmaLinux10
             image: almalinux:10
             service: systemd
-            packages: dnf -y install epel-release && dnf -y install python3 fail2ban nftables iptables openssh-server logrotate
           - name: CentOSStream
             image: quay.io/centos/centos:stream9
             service: systemd
-            packages: dnf -y install epel-release && dnf -y install python3 fail2ban nftables iptables openssh-server logrotate
           - name: Fedora
             image: fedora:44
             service: systemd
-            packages: dnf -y install python3 fail2ban nftables iptables openssh-server logrotate
           - name: openSUSE
             image: opensuse/leap:16.0
             service: systemd
-            packages: zypper --non-interactive refresh && zypper --non-interactive install python3 fail2ban nftables iptables openssh logrotate
           - name: Alpine
             image: alpine:3.24
             service: openrc
-            packages: apk add python3 fail2ban fail2ban-openrc nftables iptables ip6tables openssh logrotate
     steps:
       - uses: actions/checkout@v4
       - name: Distribution daemons, log counting, expiry and rollback
         env:
           IMAGE: ${{ matrix.image }}
-          PACKAGES: ${{ matrix.packages }}
           SERVICE: ${{ matrix.service }}
         run: |
-          docker run --name fanghu-ci --privileged -v "$PWD:/source:ro" -w /source "$IMAGE" sh -c "$PACKAGES && FANGHU_TEST_DISPOSABLE=1 python3 tests/integration.py --service '$SERVICE'"
+          docker run --name fanghu-ci --privileged -v "$PWD:/source:ro" -w /source "$IMAGE" sh -c "FANGHU_TEST_DISPOSABLE=1 sh tests/prepare-distro.sh && FANGHU_TEST_DISPOSABLE=1 python3 tests/integration.py --service '$SERVICE'"
