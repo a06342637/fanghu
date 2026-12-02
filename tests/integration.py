@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -16,11 +17,12 @@ if os.environ.get("FANGHU_TEST_DISPOSABLE") != "1" or os.geteuid() != 0:
     sys.exit("Refusing: requires root and FANGHU_TEST_DISPOSABLE=1 on a disposable host")
 spec = importlib.util.spec_from_file_location("fanghu", Path(__file__).resolve().parents[1] / "src/fanghu.py")
 fh = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = fh
 spec.loader.exec_module(fh)
 parser = argparse.ArgumentParser()
 parser.add_argument("--native", action="store_true")
 parser.add_argument("--service", choices=("systemd", "openrc"), default="systemd")
-parser.add_argument("--firewall", choices=("nftables", "iptables"), default="nftables")
+parser.add_argument("--firewall", choices=("auto", "nftables", "iptables"), default="auto")
 args = parser.parse_args()
 processes = []
 enabled = set()
@@ -63,7 +65,7 @@ class ContainerService:
             if operation == "restart":
                 self.command("stop")
             log = open("/var/log/fanghu-ci-daemon.log", "a")
-            f2b_process = subprocess.Popen([fh.executable("fail2ban-server"), "-xf", "-c", str(fh.CFG), "-s", str(fh.SOCKET), "-p", str(fh.RUN / "fail2ban.pid"), "start"], stdout=log, stderr=log)
+            f2b_process = subprocess.Popen([fh.executable("python3"), str(fh.ENGINE), "serve"], stdout=log, stderr=log)
             processes.append(f2b_process)
         elif operation == "stop":
             if f2b_process is not None and f2b_process.poll() is None:
@@ -143,13 +145,28 @@ def synthetic_tests():
     append_line(failure(ip, 44446))
     wait_until(lambda: ip in fh.banned_ips(), "third failure ban")
     fh.list_bans()
-    before = fh.run(["nft", "list", "table", "inet", "fanghu"]).stdout if args.firewall == "nftables" else fh.run(["iptables", "-S", "FANGHU4"]).stdout
+    before = fh.run(["nft", "list", "table", "inet", "fanghu"]).stdout if fh.read_manifest()["firewall"] == "nftables" else fh.run(["iptables", "-S", "FANGHU4"]).stdout
     assert ip in before
+    wait_until(lambda: "认证失败" in (fh.LOG / "fanghu.log").read_text(encoding="utf-8"), "Chinese audit events")
+    def attempts():
+        stats = sqlite3.connect(str(fh.DATA / "activity.sqlite3"))
+        try:
+            return stats.execute("SELECT COUNT(*) FROM events WHERE kind='认证失败' AND ip=?", (ip,)).fetchone()[0]
+        finally:
+            stats.close()
+    wait_until(lambda: attempts() == 3, "all three events audited exactly once")
+    fh.control().recent(fh, 24)
+    fh.control().logs(fh, 10)
     fh.install(install_options())
     wait_until(lambda: ip in fh.banned_ips(), "ban persisted through reinstall")
+    assert attempts() == 3, "Service restart duplicated historical failure events"
     fh.allow_change("add", ip)
     assert ip not in fh.banned_ips(), "Whitelist must unban"
     fh.allow_change("remove", ip)
+    internal_log = fh.LOG / "internal/fail2ban.log"
+    internal_log.rename(str(internal_log) + ".1")
+    fh.client("flushlogs")
+    time.sleep(1)
     # Rotate authentication logs and verify new file is followed.
     Path(logpath).rename(logpath + ".1")
     Path(logpath).touch(mode=0o600)
@@ -235,6 +252,13 @@ def native_tests():
         assert ip not in fh.banned_ips()
         assert attempt(host).returncode != 0
         wait_until(lambda: ip in fh.banned_ips(), "real SSH third failure")
+        def count_real_attempts():
+            connection = sqlite3.connect(str(fh.DATA / "activity.sqlite3"))
+            try:
+                return connection.execute("SELECT COUNT(*) FROM events WHERE kind='认证失败' AND ip=?", (ip,)).fetchone()[0]
+            finally:
+                connection.close()
+        wait_until(lambda: count_real_attempts() >= 3, "real journal events translated to Chinese audit")
         if ip == "198.18.0.2":
             assert not connects(), "All-ports ban did not block HTTP"
         database = sqlite3.connect(str(fh.DATA / "fail2ban.sqlite3"))
@@ -247,6 +271,8 @@ def native_tests():
         restored = database.execute("SELECT timeofban+bantime FROM bans WHERE jail=? AND ip=? ORDER BY timeofban DESC LIMIT 1", (fh.JAIL, ip)).fetchone()[0]
         database.close()
         assert restored == expiry, "Restart extended ban expiry"
+        if ip == "198.18.0.2":
+            assert not connects(), "Restart failed to restore actual DROP rules"
         fh.client("set", fh.JAIL, "unbanip", ip)
     assert connects()
     # Expiry with a shortened live-only ban, then restore production policy.
@@ -257,10 +283,28 @@ def native_tests():
     wait_until(lambda: "198.18.0.2" not in fh.banned_ips(), "short ban expiry")
     fh.client("set", fh.JAIL, "bantime", str(fh.BANTIME))
     fh.health(manifest)
+    # Existing UFW port management must not bypass an attacker's IP ban.
+    fh.run(["apt-get", "-y", "install", "ufw"], timeout=60)
+    fh.run(["ufw", "--force", "enable"])
+    fh.control().open_ports(fh, "22222,22223", "tcp")
+    assert connects()
+    fh.client("set", fh.JAIL, "banip", "198.18.0.2")
+    wait_until(lambda: "198.18.0.2" in fh.banned_ips(), "port-manager test ban")
+    fh.control().open_ports(fh, "22223", "tcp")
+    assert not connects(), "UFW allow bypassed the IP DROP rule"
+    fh.health(manifest)
+    fh.client("set", fh.JAIL, "unbanip", "198.18.0.2")
+    wait_until(connects, "unbanned HTTP after UFW update")
+    # Explicit console can exit without stopping the background daemon.
+    result = subprocess.run([sys.executable, str(fh.ENGINE), "console"], input="0\n", stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    assert result.returncode == 0 and "后台防护继续运行" in result.stdout
+    fh.health(manifest)
     fh.uninstall()
     assert Path("/etc/ssh/sshd_config").read_text() == config
     assert connects() and attempt("198.18.0.1", correct=True).returncode == 0
     assert not fh.MANIFEST.exists()
+    assert "Status: active" in fh.run(["ufw", "status"]).stdout
+    fh.run(["ufw", "disable"])
     fh.run(["ip", "netns", "del", "fh-ci-client"])
 
 
@@ -288,7 +332,7 @@ finally:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 process.kill()
-    for filename in ("/var/lib/fanghu-logs/fail2ban.log", "/var/log/fanghu-ci-daemon.log", logpath):
+    for filename in ("/var/lib/fanghu-logs/internal/fail2ban.log", "/var/lib/fanghu-logs/fanghu.log", "/var/log/fanghu-ci-daemon.log", logpath):
         if Path(filename).exists():
             print("--- " + filename + " ---")
             print(Path(filename).read_text(errors="replace")[-16000:])

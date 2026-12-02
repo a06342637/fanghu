@@ -3,10 +3,12 @@
 set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin
 export PATH
+export PYTHONIOENCODING=utf-8 PYTHONDONTWRITEBYTECODE=1
 umask 077
-VERSION=1.0.1
+VERSION=1.1.0
 # Updated by tools/sync_hash.py before each release.
-ENGINE_SHA256=a33ebaed80aadcf5f65234c86651dc43f67727c0aa28c50ac18bae8ae1685cd6
+ENGINE_SHA256=4d8396ffcebab0d72e0bfc7548ce5dacabec96ea03e9c70893029ee681e762d8
+CONSOLE_SHA256=eb8aa8e38f9d9a61fc44838f5365322913359a7b0544e459684b14a43ea3ef73
 SOURCE_URL="https://raw.githubusercontent.com/a06342637/fanghu/v${VERSION}/src/fanghu.py"
 workdir=''
 bootstrap_locked=0
@@ -18,7 +20,7 @@ cleanup() {
     trap - EXIT HUP INT TERM
     if [ -n "$workdir" ] && [ -d "$workdir" ]; then
         # mktemp creates this exact directory; never use a user-supplied deletion path.
-        case "$workdir" in /tmp/fanghu-bootstrap.*) rm -f -- "$workdir/fanghu.py"; rmdir -- "$workdir" 2>/dev/null || true;; esac
+        case "$workdir" in /tmp/fanghu-bootstrap.*) rm -f -- "$workdir/fanghu.py" "$workdir/console.py"; rmdir -- "$workdir" 2>/dev/null || true;; esac
     fi
     if [ "$bootstrap_locked" -eq 1 ]; then rmdir /run/fanghu-bootstrap.lock 2>/dev/null || true; fi
     if [ "$success" -ne 1 ]; then
@@ -77,12 +79,35 @@ bootstrap_locked=1
 printf '正在准备 fanghu %s，系统：%s，全程无需交互……\n' "$VERSION" "$os_id"
 
 install_packages() {
+    missing_tools=''
+    for tool in sudo wget curl vim zip unzip; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            package=$tool
+            if [ "$tool" = vim ] && [ "$manager" = dnf ]; then package=vim-enhanced; fi
+            missing_tools="$missing_tools $package"
+        fi
+    done
+    case "$manager" in
+        apt) dpkg-query -W -f='${Status}' net-tools 2>/dev/null | grep -q 'install ok installed' || missing_tools="$missing_tools net-tools" ;;
+        dnf) rpm -q net-tools >/dev/null 2>&1 || missing_tools="$missing_tools net-tools" ;;
+        zypper) rpm -q net-tools-deprecated >/dev/null 2>&1 || missing_tools="$missing_tools net-tools net-tools-deprecated" ;;
+        apk) apk info -e net-tools >/dev/null 2>&1 || missing_tools="$missing_tools net-tools" ;;
+    esac
+    kernel_tools=''
+    if ! command -v nft >/dev/null 2>&1 && { ! command -v iptables >/dev/null 2>&1 || ! command -v ip6tables >/dev/null 2>&1; }; then
+        kernel_tools=iptables
+        if [ "$manager" = apk ]; then kernel_tools='iptables ip6tables'; fi
+    fi
+    if [ -n "$missing_tools" ]; then printf '自动补齐缺少的基础工具：%s\n' "$missing_tools"; else printf '基础工具检查通过，无需重复安装。\n'; fi
+    printf 'IP 过滤模式：仅使用现有或必要的底层工具，不安装启用 UFW/firewalld，不更改全局放行策略。\n'
+    # Word splitting below is intentional: both lists contain only fixed package names.
+    # shellcheck disable=SC2086
     case "$manager" in
         apt)
             export DEBIAN_FRONTEND=noninteractive
             export NEEDRESTART_MODE=l
             apt-get -o Acquire::Retries=3 update
-            apt-get -o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confold -y --no-install-recommends install python3 python3-systemd fail2ban nftables iptables ca-certificates curl logrotate
+            apt-get -o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confold -y --no-install-recommends install python3 python3-systemd fail2ban ca-certificates logrotate iproute2 $missing_tools $kernel_tools
             ;;
         dnf)
             if command -v dnf >/dev/null 2>&1; then pm=dnf; else pm=yum; fi
@@ -92,16 +117,14 @@ install_packages() {
                 case "$el_major" in 8|9|10) ;; *) die 'RHEL 系仅支持 8、9、10。';; esac
                 "$pm" -y install "https://dl.fedoraproject.org/pub/epel/epel-release-latest-${el_major}.noarch.rpm"
             fi
-            # curl-minimal already supports HTTPS; do not replace conflicting packages.
-            if ! command -v curl >/dev/null 2>&1; then "$pm" -y install curl; fi
-            "$pm" -y install python3 python3-systemd fail2ban nftables iptables ca-certificates logrotate
+            "$pm" -y --setopt=install_weak_deps=False install python3 python3-systemd fail2ban-server ca-certificates logrotate iproute $missing_tools $kernel_tools
             ;;
         zypper)
             zypper --non-interactive refresh
-            zypper --non-interactive install python3 python3-systemd fail2ban nftables iptables ca-certificates curl logrotate
+            zypper --non-interactive install --no-recommends python3 python3-systemd fail2ban ca-certificates logrotate iproute2 $missing_tools $kernel_tools
             ;;
         apk)
-            apk add python3 fail2ban fail2ban-openrc nftables iptables ip6tables ca-certificates curl logrotate
+            apk add python3 fail2ban fail2ban-openrc ca-certificates logrotate iproute2 $missing_tools $kernel_tools
             ;;
     esac
 }
@@ -124,10 +147,14 @@ workdir=$(mktemp -d /tmp/fanghu-bootstrap.XXXXXXXXXX)
 if [ -n "${FANGHU_SOURCE_DIR:-}" ]; then
     [ -f "$FANGHU_SOURCE_DIR/src/fanghu.py" ] || die '本地源码缺少 src/fanghu.py。'
     cp -- "$FANGHU_SOURCE_DIR/src/fanghu.py" "$workdir/fanghu.py"
+    cp -- "$FANGHU_SOURCE_DIR/src/console.py" "$workdir/console.py"
 else
     curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 3 --connect-timeout 20 --max-time 180 "$SOURCE_URL" -o "$workdir/fanghu.py"
+    curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 3 --connect-timeout 20 --max-time 180 "https://raw.githubusercontent.com/a06342637/fanghu/v${VERSION}/src/console.py" -o "$workdir/console.py"
 fi
 actual=$(sha256sum "$workdir/fanghu.py" | cut -d ' ' -f 1)
 [ "$actual" = "$ENGINE_SHA256" ] || die '源码 SHA-256 校验失败，拒绝执行。请下载同一发布版本的完整安装器。'
+actual=$(sha256sum "$workdir/console.py" | cut -d ' ' -f 1)
+[ "$actual" = "$CONSOLE_SHA256" ] || die '控制台源码 SHA-256 校验失败，拒绝执行。'
 python3 "$workdir/fanghu.py" install "$@"
 success=1

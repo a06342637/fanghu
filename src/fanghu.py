@@ -19,7 +19,9 @@ import sys
 import tempfile
 import time
 
-VERSION = "1.0.1"
+sys.dont_write_bytecode = True
+
+VERSION = "1.1.0"
 BASE = Path("/etc/fanghu")
 CFG = BASE / "fail2ban"
 DATA = Path("/var/lib/fanghu")
@@ -29,6 +31,7 @@ LIB = Path("/usr/local/lib/fanghu")
 BACKUP = Path("/var/backups/fanghu")
 MANIFEST = DATA / "install.json"
 ENGINE = LIB / "fanghu.py"
+CONTROL = LIB / "console.py"
 LAUNCHER = Path("/usr/local/bin/fanghu")
 SOCKET = RUN / "fail2ban.sock"
 JAIL = "fanghu-sshd"
@@ -36,11 +39,30 @@ FINDTIME = 600
 BANTIME = 172800
 MAXRETRY = 3
 SSH_BLOCK = "# BEGIN FANGHU MANAGED INCLUDE\nInclude /etc/fanghu/sshd.conf\n# END FANGHU MANAGED INCLUDE\n"
-SAFE_ENV = dict(os.environ, PATH="/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin", LC_ALL="C")
+SAFE_ENV = dict(os.environ, PATH="/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin", LC_ALL="C", PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
+_control = None
 
 
 class Error(Exception):
     pass
+
+
+def control():
+    global _control
+    if _control is None:
+        spec = importlib.util.spec_from_file_location("fanghu_console", Path(__file__).with_name("console.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _control = module
+    return _control
+
+
+def note(kind, detail, ip="", store=True):
+    # Audit failure must not undo an IP DROP rule that already succeeded.
+    try:
+        control().audit(sys.modules[__name__], kind, detail, ip, store=store)
+    except (Error, OSError, ValueError, sqlite3.Error):
+        print("中文审计记录暂时不可用，请检查磁盘和日志权限。", file=sys.stderr)
 
 
 def run(args, check=True, input_text=None, timeout=45):
@@ -274,7 +296,7 @@ def iptables_chain(version, required=False):
     return True
 
 
-def firewall(operation, value=None):
+def firewall(operation, value=None, duration=None, emit_event=True, restored=False):
     manifest = read_manifest()
     with lock("firewall.lock"):
         backend = manifest["firewall"]
@@ -323,6 +345,11 @@ def firewall(operation, value=None):
                         run([tool, "-w", "5", "-N", chain])
                     if not linked:
                         run([tool, "-w", "5", "-I", "INPUT", "1"] + jump[1:])
+                    else:
+                        input_rules = [line for line in run([tool, "-w", "5", "-S", "INPUT"]).stdout.splitlines() if line.startswith("-A INPUT ")]
+                        if not input_rules or input_rules[0] != "-A " + " ".join(jump):
+                            run([tool, "-w", "5", "-D"] + jump)
+                            run([tool, "-w", "5", "-I", "INPUT", "1"] + jump[1:])
                 elif operation == "check":
                     if not linked:
                         raise Error("防火墙链未加载：" + chain)
@@ -351,6 +378,14 @@ def firewall(operation, value=None):
                         run([tool, "-w", "5", "-D"] + rule)
         else:
             raise Error("未知防火墙后端")
+    if emit_event and operation == "ban":
+        seconds = BANTIME if duration is None else int(duration)
+        if restored:
+            note("恢复封禁", "已恢复未到期的 IP 封禁，原到期时间继续有效", str(ip))
+        else:
+            note("封禁", "已封禁全部入站访问，封禁时长 {} 秒，到期自动解除".format(seconds), str(ip))
+    elif emit_event and operation == "unban":
+        note("解封", "已解除本工具的 IP 封禁", str(ip))
 
 
 def choose_firewall(requested, existing):
@@ -418,9 +453,9 @@ def templates(manifest):
                    "ignoreregex =\nmaxlines = 1\njournalmatch = _SYSTEMD_UNIT=ssh.service + _SYSTEMD_UNIT=sshd.service + _COMM=sshd + _COMM=sshd-session\n")
     action_text = ("[Definition]\nactionstart = {0} prepare\nactionstop = {0} stop\n"
                    "actioncheck = {0} check\nactionflush = {0} flush\n"
-                   "actionban = {0} ban <ip>\nactionunban = {0} unban <ip>\n"
+                   "actionban = {0} ban <ip> <bantime> <restored>\nactionunban = {0} unban <ip>\n"
                    "[Init]\nactionstart_on_demand = false\ntimeout = 30\n".format(command))
-    main_text = ("[DEFAULT]\nloglevel = INFO\nlogtarget = /var/lib/fanghu-logs/fail2ban.log\n"
+    main_text = ("[DEFAULT]\nloglevel = INFO\nlogtarget = /var/lib/fanghu-logs/internal/fail2ban.log\n"
                  "socket = /run/fanghu/fail2ban.sock\npidfile = /run/fanghu/fail2ban.pid\n"
                  "dbfile = /var/lib/fanghu/fail2ban.sqlite3\ndbpurgeage = 604800\n"
                  "dbmaxmatches = 3\nallowipv6 = yes\n[Definition]\n[Thread]\n")
@@ -430,31 +465,32 @@ def templates(manifest):
         service_text = ("[Unit]\nDescription=Fanghu SSH authentication protection\nAfter=network.target\n"
                         "[Service]\nType=simple\nRuntimeDirectory=fanghu\nRuntimeDirectoryMode=0700\n"
                         "RuntimeDirectoryPreserve=yes\nExecStartPre={0} prepare\n"
-                        "ExecStart={1} -xf {2} start\nExecStop={3} {2} stop\n"
+                        "ExecStart={4} {5} serve\nExecStop={3} {2} stop\n"
                         "ExecStopPost={0} stop\nRestart=always\nRestartSec=5\n"
                         "TimeoutStopSec=60\nUMask=0077\nNoNewPrivileges=true\nPrivateTmp=true\n"
                         "ProtectHome=true\nProtectSystem=full\n"
-                        "[Install]\nWantedBy=multi-user.target\n".format(command, f2b_server, args, f2b_client))
+                        "[Install]\nWantedBy=multi-user.target\n".format(command, f2b_server, args, f2b_client, python, ENGINE))
         unit_mode = 0o644
     else:
         unit = Path("/etc/init.d/fanghu")
         service_text = ("#!/sbin/openrc-run\nname=\"fanghu\"\ndescription=\"SSH authentication protection\"\n"
                         "supervisor=\"supervise-daemon\"\ncommand=\"{}\"\n"
-                        "command_args=\"-xf {} start\"\nrespawn_delay=5\nrespawn_max=0\n"
-                        "output_log=\"/var/lib/fanghu-logs/service.log\"\nerror_log=\"/var/lib/fanghu-logs/service.log\"\n"
+                        "command_args=\"{} serve\"\nrespawn_delay=5\nrespawn_max=0\n"
+                        "output_log=\"/var/lib/fanghu-logs/internal/supervisor.log\"\nerror_log=\"/var/lib/fanghu-logs/internal/supervisor.log\"\n"
                         "depend() {{ need net; after firewall; }}\n"
                         "start_pre() {{ checkpath -d -m 0700 /run/fanghu; {} prepare; }}\n"
-                        "stop_post() {{ {} stop; }}\n".format(f2b_server, args, command, command))
+                        "stop_post() {{ {} stop; }}\n".format(python, ENGINE, command, command))
         unit_mode = 0o755
     common = Path("/etc/fail2ban/filter.d/common.conf")
     safe_file(common, True)
-    logrotate = ("/var/lib/fanghu-logs/*.log {{\n  weekly\n  rotate 8\n  compress\n  delaycompress\n"
+    logrotate = ("/var/lib/fanghu-logs/*.log /var/lib/fanghu-logs/internal/*.log {{\n  weekly\n  rotate 8\n  compress\n  delaycompress\n"
                  "  missingok\n  notifempty\n  create 0600 root root\n  sharedscripts\n"
                  "  postrotate\n    {} -c /etc/fanghu/fail2ban -s /run/fanghu/fail2ban.sock flushlogs >/dev/null 2>&1 || true\n"
                  "  endscript\n}}\n".format(f2b_client))
     return {
+        CONTROL: (Path(__file__).with_name("console.py").read_bytes(), 0o700),
         ENGINE: (Path(__file__).read_bytes(), 0o700),
-        LAUNCHER: ("#!/bin/sh\nexec {} {} \"$@\"\n".format(python, ENGINE), 0o755),
+        LAUNCHER: ("#!/bin/sh\nexport PYTHONIOENCODING=utf-8 PYTHONDONTWRITEBYTECODE=1\nexec {} {} \"$@\"\n".format(python, ENGINE), 0o755),
         CFG / "fail2ban.conf": (main_text, 0o600),
         CFG / "jail.conf": (config_text(manifest), 0o600),
         CFG / "filter.d/common.conf": (common.read_bytes(), 0o600),
@@ -488,6 +524,7 @@ def health(manifest):
     service = Service(manifest["service"])
     if not service.active("fanghu") or not service.enabled("fanghu"):
         raise Error("防护服务未运行或未设置开机启动")
+    control().heartbeat(sys.modules[__name__])
 
 
 def snapshot(paths):
@@ -556,14 +593,29 @@ def install(args):
             raise Error("检测到遗留 SSH 标记，请先检查并恢复")
         previous_active = service.active("fanghu") if existing else False
         previous_enabled = service.enabled("fanghu") if existing else False
+        previous_activity = (DATA / "activity.sqlite3").exists()
         trusted_dir(BACKUP)
         backup_name = datetime.datetime.now(datetime.timezone.utc).strftime("sshd-%Y%m%dT%H%M%S-") + str(os.getpid()) + ".conf"
         atomic_write(BACKUP / backup_name, old[ssh_path][0])
         print("正在配置独立防护服务，请稍候……", flush=True)
         service_touched = False
         try:
+            # Stop the old daemon before replacing runtime modules it may invoke.
+            if existing and previous_active:
+                service_touched = True
+                service.command("stop")
             for path in (BASE, DATA, LOG, LIB):
                 trusted_dir(path)
+            trusted_dir(LOG / "internal")
+            # Keep older English diagnostics separate from the Chinese main log.
+            for path in list(LOG.iterdir()):
+                if re.fullmatch(r"(?:fail2ban|service)\.log(?:\.\d+)?(?:\.gz)?", path.name):
+                    safe_file(path, True)
+                    target = LOG / "internal" / ("legacy-" + str(os.getpid()) + "-" + path.name)
+                    safe_file(target)
+                    if target.exists():
+                        raise Error("诊断备份文件已存在，拒绝覆盖：" + str(target))
+                    os.replace(str(path), str(target))
             manifest["files"] = [str(p) for p in files]
             manifest["hashes"] = {str(p): hashlib.sha256((v[0].encode("utf-8") if isinstance(v[0], str) else v[0])).hexdigest() for p, v in files.items()}
             save_manifest(manifest)
@@ -575,14 +627,14 @@ def install(args):
             client("-t")
             service.refresh()
             service_touched = True
-            if existing and previous_active:
-                service.command("stop")
             service.command("enable")
             service.command("start")
             for attempt in range(30):
-                if client("ping", check=False).returncode == 0:
+                try:
+                    health(manifest)
                     break
-                time.sleep(0.5)
+                except (Error, OSError, sqlite3.Error):
+                    time.sleep(0.5)
             health(manifest)
             service.command("reload", ssh_name)
         except (Exception, KeyboardInterrupt) as exc:
@@ -603,6 +655,15 @@ def install(args):
                 except Exception as disable_exc:
                     errors.append(str(disable_exc))
             errors.extend(restore(old))
+            if existing and not previous_activity:
+                for name in ("activity.sqlite3", "activity.sqlite3-wal", "activity.sqlite3-shm", "activity.sqlite3-journal"):
+                    path = DATA / name
+                    try:
+                        safe_file(path)
+                        if path.exists():
+                            path.unlink()
+                    except Exception as cleanup_exc:
+                        errors.append(str(cleanup_exc))
             if not existing and not errors:
                 for root in (BASE, LIB, DATA):
                     try:
@@ -626,6 +687,8 @@ def install(args):
         print("查看状态：fanghu status  |  封禁列表：fanghu list  |  手动解封：fanghu unban <IP>")
         print("一键卸载：fanghu uninstall  |  完整检查：fanghu doctor")
         print("日志：/var/lib/fanghu-logs/；SSH 备份：/var/backups/fanghu/。")
+        print("进入中文交互控制台：fanghu；最近攻击：fanghu attacks；中文日志：fanghu logs。")
+        note("安装完成", "版本 {} 已安装，服务及中文日志监控运行正常".format(VERSION))
 
 
 def banned_ips():
@@ -696,6 +759,7 @@ def allow_change(operation, value):
                     errors.append(str(revert_exc))
             raise Error("白名单更新失败：{}；回滚结果：{}".format(exc, "；".join(errors) if errors else "配置与运行规则已恢复"))
         print("白名单已{}：{}".format("添加" if operation == "add" else "移除", net))
+        note("白名单管理", "白名单已{} {}".format("添加" if operation == "add" else "移除", net))
 
 
 def verified_removal(path, roots):
@@ -721,6 +785,7 @@ def uninstall():
         if not manifest:
             print("当前未安装 fanghu，无需卸载。")
             return
+        control()  # Keep the audit writer loaded before removing its source file.
         ssh_path = Path(manifest["ssh_config"])
         safe_file(ssh_path, True)
         original = snapshot([ssh_path])
@@ -767,7 +832,7 @@ def uninstall():
                     path.unlink()
                 else:
                     retained.append(str(path))
-        for name in ("fail2ban.sqlite3", "fail2ban.sqlite3-wal", "fail2ban.sqlite3-shm", "fail2ban.sqlite3-journal", "install.json"):
+        for name in ("fail2ban.sqlite3", "fail2ban.sqlite3-wal", "fail2ban.sqlite3-shm", "fail2ban.sqlite3-journal", "activity.sqlite3", "activity.sqlite3-wal", "activity.sqlite3-shm", "activity.sqlite3-journal", "install.json"):
             path = DATA / name
             safe_file(path)
             if path.exists():
@@ -786,6 +851,7 @@ def uninstall():
         print("日志和备份已保留：/var/lib/fanghu-logs/、/var/backups/fanghu/；共享依赖包已保留。")
         if retained:
             print("以下文件已被管理员修改，为避免误删而保留，请检查：" + "、".join(retained))
+        note("卸载完成", "服务与自身 IP 封禁已移除；既有端口放行规则及日志已保留", store=False)
 
 
 class ChineseParser(argparse.ArgumentParser):
@@ -804,6 +870,20 @@ def parser():
     command.add_argument("--firewall", choices=("auto", "nftables", "iptables"), default="auto")
     for name in ("status", "doctor", "list", "uninstall"):
         commands.add_parser(name)
+    commands.add_parser("console", help="中文交互控制台")
+    commands.add_parser("serve", help=argparse.SUPPRESS)
+    command = commands.add_parser("attacks", help="最近攻击 IP 统计")
+    command.add_argument("--hours", type=int, choices=(1, 24, 168), default=24)
+    command.add_argument("--limit", type=int, default=20)
+    command = commands.add_parser("logs", help="查看中文日志")
+    command.add_argument("--lines", type=int, default=50)
+    command = commands.add_parser("upgrade", help="在线升级，保留白名单与封禁到期信息")
+    command.add_argument("--check", action="store_true")
+    command = commands.add_parser("ports", help="现有防火墙端口管理")
+    command.add_argument("operation", choices=("status", "allow"), default="status", nargs="?")
+    command.add_argument("ports", nargs="?")
+    command.add_argument("--protocol", choices=("tcp", "udp"), default="tcp")
+    command.add_argument("--zone")
     command = commands.add_parser("unban")
     command.add_argument("ip")
     command = commands.add_parser("allow")
@@ -812,6 +892,8 @@ def parser():
     command = commands.add_parser("firewall", help=argparse.SUPPRESS)
     command.add_argument("operation", choices=("prepare", "stop", "check", "flush", "ban", "unban"))
     command.add_argument("ip", nargs="?")
+    command.add_argument("duration", type=float, nargs="?")
+    command.add_argument("restored", type=int, choices=(0, 1), nargs="?", default=0)
     return value
 
 
@@ -820,16 +902,38 @@ def main():
     try:
         args = parser().parse_args()
         if not args.command:
-            parser().print_help()
-            return 2
+            if sys.stdin.isatty():
+                args.command = "console"
+            else:
+                parser().print_help()
+                return 2
         if os.name != "posix" or os.geteuid() != 0:
             raise Error("请在 Linux 上使用 root 权限运行（或使用 sudo）")
         if args.command == "install":
             install(args)
+        elif args.command == "console":
+            return control().console(sys.modules[__name__])
+        elif args.command == "serve":
+            return control().serve(sys.modules[__name__])
+        elif args.command == "attacks":
+            control().recent(sys.modules[__name__], args.hours, args.limit)
+        elif args.command == "logs":
+            control().logs(sys.modules[__name__], args.lines)
+        elif args.command == "upgrade":
+            control().upgrade(sys.modules[__name__], args.check)
+        elif args.command == "ports":
+            if args.operation == "allow":
+                if not args.ports:
+                    raise Error("缺少端口，例如 fanghu ports allow 80,443")
+                control().open_ports(sys.modules[__name__], args.ports, args.protocol, args.zone)
+            else:
+                control().port_status(sys.modules[__name__])
         elif args.command == "firewall":
             if args.operation in ("ban", "unban") and not args.ip:
                 raise Error("缺少 IP 参数")
-            firewall(args.operation, args.ip)
+            if args.duration is not None and not 1 <= args.duration <= 31536000:
+                raise Error("封禁时长参数不合法")
+            firewall(args.operation, args.ip, args.duration, restored=bool(args.restored))
         elif args.command in ("status", "doctor"):
             manifest = read_manifest()
             health(manifest)

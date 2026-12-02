@@ -13,14 +13,15 @@ if os.name != "posix":
     sys.modules["fcntl"] = types.SimpleNamespace()
 spec = importlib.util.spec_from_file_location("fanghu", Path(__file__).resolve().parents[1] / "src/fanghu.py")
 fh = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = fh
 spec.loader.exec_module(fh)
 
 
 class SecurityTests(unittest.TestCase):
-    @unittest.skipUnless(os.name == "posix", "POSIX shell command test")
+    @unittest.skipUnless(os.name == "posix" and os.geteuid() == 0, "Linux root entry test")
     def test_one_line_download_discards_partial_content(self):
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
-        command = re.search(r"```sh\n([^\n]+)\n```", readme).group(1)
+        command = re.search(r"```sh\n(.*?)\n```", readme, re.S).group(1)
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             def downloader(name, content, result):
@@ -28,6 +29,7 @@ class SecurityTests(unittest.TestCase):
                 path.write_text("#!/bin/sh\nprintf '%s' '" + content + "'\nexit " + str(result) + "\n")
                 os.chmod(str(path), 0o700)
             env = dict(os.environ, PATH=directory + os.pathsep + os.environ.get("PATH", ""))
+            env.pop("FANGHU_SOURCE_DIR", None)
             downloader("curl", 'echo PARTIAL_SHOULD_NEVER_RUN;', 1)
             downloader("wget", 'echo FULL_DOWNLOAD_OK', 0)
             result = subprocess.run(["sh", "-c", command], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)

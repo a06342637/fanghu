@@ -17,11 +17,21 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y shellcheck
-          shellcheck install.sh
+          shellcheck install.sh bootstrap.sh
           sh -n install.sh
-          python3 -m py_compile src/fanghu.py tests/integration.py
+          python3 -m py_compile src/fanghu.py src/console.py tests/integration.py
           python3 tools/sync_hash.py --check
-          sudo python3 -m unittest discover -s tests -p 'test_security.py' -v
+          python3 tools/sync_entry.py --check
+          sudo python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+  minimal-bootstrap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fresh Debian without curl or wget
+        run: |
+          docker run --rm -v "$PWD:/source:ro" -w /source debian:13 sh -c '! command -v curl && ! command -v wget && sh bootstrap.sh --prepare-only && command -v curl && FANGHU_TEST_DISPOSABLE=1 sh tests/prepare-distro.sh'
 
   native:
     runs-on: ubuntu-24.04
