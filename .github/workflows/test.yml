@@ -1,0 +1,106 @@
+name: Linux protection tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax, integrity and input security
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y shellcheck
+          shellcheck install.sh
+          sh -n install.sh
+          python3 -m py_compile src/fanghu.py tests/integration.py
+          python3 tools/sync_hash.py --check
+          sudo python3 -m unittest discover -s tests -p 'test_security.py' -v
+
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        firewall: [nftables, iptables]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare disposable native host
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y openssh-server sshpass iproute2
+          sudo systemctl disable --now ssh.socket || true
+          sudo systemctl start ssh
+      - name: Real SSH, all ports, IPv6, restart and uninstall
+        run: sudo env FANGHU_TEST_DISPOSABLE=1 python3 tests/integration.py --native --firewall '${{ matrix.firewall }}'
+      - name: Save diagnostics
+        if: always()
+        run: |
+          mkdir -p test-results
+          sudo journalctl -u fanghu --no-pager > test-results/service.log || true
+          sudo cp -r /var/log/fanghu test-results/ 2>/dev/null || true
+          sudo chmod -R a+rX test-results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-${{ matrix.firewall }}-diagnostics
+          path: test-results/
+
+  distributions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu
+            image: ubuntu:24.04
+            service: systemd
+            packages: apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 fail2ban nftables iptables openssh-server logrotate
+          - name: Debian
+            image: debian:13
+            service: systemd
+            packages: apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 fail2ban nftables iptables openssh-server logrotate
+          - name: Rocky
+            image: rockylinux:9
+            service: systemd
+            packages: dnf -y install epel-release && dnf -y install python3 fail2ban nftables iptables openssh-server logrotate
+          - name: AlmaLinux8
+            image: almalinux:8
+            service: systemd
+            packages: dnf -y install epel-release && dnf -y install python3 fail2ban nftables iptables openssh-server logrotate
+          - name: AlmaLinux10
+            image: almalinux:10
+            service: systemd
+            packages: dnf -y install epel-release && dnf -y install python3 fail2ban nftables iptables openssh-server logrotate
+          - name: CentOSStream
+            image: quay.io/centos/centos:stream9
+            service: systemd
+            packages: dnf -y install epel-release && dnf -y install python3 fail2ban nftables iptables openssh-server logrotate
+          - name: Fedora
+            image: fedora:44
+            service: systemd
+            packages: dnf -y install python3 fail2ban nftables iptables openssh-server logrotate
+          - name: openSUSE
+            image: opensuse/leap:16.0
+            service: systemd
+            packages: zypper --non-interactive refresh && zypper --non-interactive install python3 fail2ban nftables iptables openssh logrotate
+          - name: Alpine
+            image: alpine:3.24
+            service: openrc
+            packages: apk add python3 fail2ban fail2ban-openrc nftables iptables ip6tables openssh logrotate
+    steps:
+      - uses: actions/checkout@v4
+      - name: Distribution daemons, log counting, expiry and rollback
+        env:
+          IMAGE: ${{ matrix.image }}
+          PACKAGES: ${{ matrix.packages }}
+          SERVICE: ${{ matrix.service }}
+        run: |
+          docker run --name fanghu-ci --privileged -v "$PWD:/source:ro" -w /source "$IMAGE" sh -c "$PACKAGES && FANGHU_TEST_DISPOSABLE=1 python3 tests/integration.py --service '$SERVICE'"
