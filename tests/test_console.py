@@ -12,6 +12,22 @@ spec.loader.exec_module(ui)
 
 
 class ControlTests(unittest.TestCase):
+    def test_upgrade_check_does_not_execute_installer_or_downgrade(self):
+        core = types.SimpleNamespace(read_manifest=lambda: {"version": "1.9.0"})
+        with mock.patch.object(ui, "fetch_installer", return_value=("1.10.0", b"unused")), mock.patch.object(ui.subprocess, "run") as execute, contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(ui.upgrade(core, True))
+            execute.assert_not_called()
+        with mock.patch.object(ui, "fetch_installer", return_value=("1.2.0", b"unused")), mock.patch.object(ui.subprocess, "run") as execute, contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(ui.upgrade(core, True))
+            execute.assert_not_called()
+
+    def test_multiple_firewalld_zones_require_explicit_target(self):
+        class Error(Exception):
+            pass
+        core = types.SimpleNamespace(Error=Error, read_manifest=lambda: {})
+        with mock.patch.object(ui, "manager", return_value="firewalld"), mock.patch.object(ui, "active_zones", return_value=["public", "internal"]), self.assertRaises(Error):
+            ui.open_ports(core, "443")
+
     def test_ports_validate_before_any_firewall_change(self):
         self.assertEqual(ui.parse_ports("80,443,080,8000-8010"), ["80", "443", "8000-8010"])
         for value in ("22;id", "$(id)", "0", "65536", "100-1", "--help", "80/udp", ""):

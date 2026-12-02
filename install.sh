@@ -8,7 +8,7 @@ umask 077
 VERSION=1.1.0
 # Updated by tools/sync_hash.py before each release.
 ENGINE_SHA256=4d8396ffcebab0d72e0bfc7548ce5dacabec96ea03e9c70893029ee681e762d8
-CONSOLE_SHA256=eb8aa8e38f9d9a61fc44838f5365322913359a7b0544e459684b14a43ea3ef73
+CONSOLE_SHA256=140ce6bd834a9eef0267089518c8f301fc00026282e456a80e03fa8c81522372
 SOURCE_URL="https://raw.githubusercontent.com/a06342637/fanghu/v${VERSION}/src/fanghu.py"
 workdir=''
 bootstrap_locked=0
@@ -79,6 +79,18 @@ bootstrap_locked=1
 printf '正在准备 fanghu %s，系统：%s，全程无需交互……\n' "$VERSION" "$os_id"
 
 install_packages() {
+    wanted_backend=auto
+    next_backend=0
+    for argument in "$@"; do
+        if [ "$next_backend" -eq 1 ]; then
+            wanted_backend=$argument
+            next_backend=0
+        elif [ "$argument" = --firewall ]; then
+            next_backend=1
+        else
+            case "$argument" in --firewall=*) wanted_backend=${argument#--firewall=};; esac
+        fi
+    done
     missing_tools=''
     for tool in sudo wget curl vim zip unzip; do
         if ! command -v "$tool" >/dev/null 2>&1; then
@@ -94,9 +106,11 @@ install_packages() {
         apk) apk info -e net-tools >/dev/null 2>&1 || missing_tools="$missing_tools net-tools" ;;
     esac
     kernel_tools=''
-    if ! command -v nft >/dev/null 2>&1 && { ! command -v iptables >/dev/null 2>&1 || ! command -v ip6tables >/dev/null 2>&1; }; then
-        kernel_tools=iptables
-        if [ "$manager" = apk ]; then kernel_tools='iptables ip6tables'; fi
+    if [ "$wanted_backend" = iptables ] || ! command -v nft >/dev/null 2>&1; then
+        if ! command -v iptables >/dev/null 2>&1 || ! command -v ip6tables >/dev/null 2>&1; then
+            kernel_tools=iptables
+            if [ "$manager" = apk ]; then kernel_tools='iptables ip6tables'; fi
+        fi
     fi
     if [ -n "$missing_tools" ]; then printf '自动补齐缺少的基础工具：%s\n' "$missing_tools"; else printf '基础工具检查通过，无需重复安装。\n'; fi
     printf 'IP 过滤模式：仅使用现有或必要的底层工具，不安装启用 UFW/firewalld，不更改全局放行策略。\n'
@@ -133,7 +147,7 @@ install_packages() {
 # Record its existence; never stop/disable an instance that was already installed.
 had_fail2ban=0
 if command -v fail2ban-server >/dev/null 2>&1; then had_fail2ban=1; fi
-install_packages
+install_packages "$@"
 if [ "$had_fail2ban" -eq 0 ]; then
     if [ -d /run/systemd/system ]; then
         systemctl disable --now fail2ban >/dev/null 2>&1 || true

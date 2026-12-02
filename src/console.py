@@ -308,6 +308,13 @@ def port_status(core):
         print("  {:>5}/{}  监听地址：{}".format(port, protocol, host))
     if active == "firewalld":
         print("默认区域：" + safe_text(core.run(["firewall-cmd", "--get-default-zone"]).stdout.strip()))
+        zones = active_zones(core)
+        print("当前活动区域：" + ("、".join(zones) if zones else "未分配，使用默认区域"))
+
+
+def active_zones(core):
+    output = core.run(["firewall-cmd", "--get-active-zones"]).stdout
+    return [line.strip() for line in output.splitlines() if not line.startswith(" ") and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", line.strip())]
 
 
 def restore_filters(core):
@@ -329,7 +336,11 @@ def open_ports(core, value, protocol="tcp", zone=None):
     if not active:
         raise core.Error("未启用 UFW/firewalld，无需额外放通；现有系统或云端规则需在其管理处调整。不会为开端口启用新的防火墙")
     if active == "firewalld":
-        zone = zone or core.run(["firewall-cmd", "--get-default-zone"]).stdout.strip()
+        if not zone:
+            zones = active_zones(core)
+            if len(zones) > 1:
+                raise core.Error("有多个活动区域，请明确指定 --zone：" + "、".join(zones))
+            zone = zones[0] if zones else core.run(["firewall-cmd", "--get-default-zone"]).stdout.strip()
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", zone):
             raise core.Error("firewalld 区域名称不合法")
         if zone not in core.run(["firewall-cmd", "--get-zones"]).stdout.split():
@@ -401,7 +412,7 @@ def console(core):
                     protocol = input("协议 tcp / udp [tcp]：").strip() or "tcp"
                     zone = None
                     if manager(core) == "firewalld":
-                        zone = input("firewalld 区域（回车使用默认区域）：").strip() or None
+                        zone = input("firewalld 区域（回车自动选择唯一活动区域）：").strip() or None
                     open_ports(core, ports, protocol, zone)
             elif choice == "8":
                 logs(core)

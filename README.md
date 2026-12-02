@@ -14,7 +14,10 @@
 ```sh
 sh -c '
 set -eu
-[ "$(uname -s)" = Linux ] && [ "$(id -u)" -eq 0 ] || { echo "请在 Linux 服务器使用 root 运行。" >&2; exit 1; }
+if [ "$(uname -s)" != Linux ] || [ "$(id -u)" -ne 0 ]; then
+    echo "请在 Linux 服务器使用 root 运行。" >&2
+    exit 1
+fi
 if ! command -v curl >/dev/null 2>&1 || { [ ! -s /etc/ssl/certs/ca-certificates.crt ] && [ ! -s /etc/pki/tls/certs/ca-bundle.crt ] && [ ! -s /etc/ssl/ca-bundle.pem ]; }; then
     packages=ca-certificates
     if ! command -v curl >/dev/null 2>&1; then packages="ca-certificates curl"; fi
@@ -152,7 +155,7 @@ fanghu ports allow 51820 --protocol udp
 fanghu ports allow 443 --protocol tcp --zone public
 ```
 
-协议支持 tcp、udp；firewalld 默认使用其默认区域，也可指定区域。UFW/firewalld 没有启用时，不会为了开端口启用新防火墙。原生 nft/iptables 的其他手工策略应由其原管理方式配置，工具不猜测修改；云安全组、路由器和上游网络规则不由本机脚本控制。
+协议支持 tcp、udp；firewalld 自动选择唯一活动区域；没有活动区域时使用默认区域，有多个活动区域时必须明确指定目标。UFW/firewalld 没有启用时，不会为了开端口启用新防火墙。原生 nft/iptables 的其他手工策略应由其原管理方式配置，工具不猜测修改；云安全组、路由器和上游网络规则不由本机脚本控制。
 
 每次放通端口后重新加载本工具正在封禁的 IP，使端口 ACCEPT 规则不会绕过攻击 IP 封禁。控制台明确开放的端口在卸载后保留，避免卸载导致管理员连接被关闭。端口操作的成功表示本机防火墙规则已提交，公网连通仍受云端等其他规则约束。
 

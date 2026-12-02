@@ -1,7 +1,10 @@
 #!/bin/sh
 # This loader can prepare HTTPS download tools before fetching the installer.
 set -eu
-[ "$(uname -s)" = Linux ] && [ "$(id -u)" -eq 0 ] || { echo "请在 Linux 服务器使用 root 运行。" >&2; exit 1; }
+if [ "$(uname -s)" != Linux ] || [ "$(id -u)" -ne 0 ]; then
+    echo "请在 Linux 服务器使用 root 运行。" >&2
+    exit 1
+fi
 if ! command -v curl >/dev/null 2>&1 || { [ ! -s /etc/ssl/certs/ca-certificates.crt ] && [ ! -s /etc/pki/tls/certs/ca-bundle.crt ] && [ ! -s /etc/ssl/ca-bundle.pem ]; }; then
     packages=ca-certificates
     if ! command -v curl >/dev/null 2>&1; then packages="ca-certificates curl"; fi
