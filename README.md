@@ -39,7 +39,7 @@ sh -c 'set -eu; export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l; apt-ge
 **Rocky / AlmaLinux / RHEL / CentOS Stream / Fedora：**
 
 ```sh
-sh -c 'set -eu; if command -v dnf >/dev/null 2>&1; then dnf -y install ca-certificates curl; else yum -y install ca-certificates curl; fi; f=$(mktemp /tmp/fanghu-install.XXXXXXXX); trap "rm -f -- \"$f\"" EXIT; curl --proto "=https" --tlsv1.2 -fsSL --retry 3 https://raw.githubusercontent.com/a06342637/fanghu/v1.0.0/install.sh -o "$f"; sh "$f"'
+sh -c 'set -eu; if command -v dnf >/dev/null 2>&1; then pm=dnf; else pm=yum; fi; "$pm" -y install ca-certificates; if ! command -v curl >/dev/null 2>&1; then "$pm" -y install curl; fi; f=$(mktemp /tmp/fanghu-install.XXXXXXXX); trap "rm -f -- \"$f\"" EXIT; curl --proto "=https" --tlsv1.2 -fsSL --retry 3 https://raw.githubusercontent.com/a06342637/fanghu/v1.0.0/install.sh -o "$f"; sh "$f"'
 ```
 
 **openSUSE Leap / Tumbleweed：**

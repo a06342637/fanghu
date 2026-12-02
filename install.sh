@@ -63,7 +63,9 @@ install_packages() {
                 case "$el_major" in 8|9|10) ;; *) die 'RHEL 系仅支持 8、9、10。';; esac
                 "$pm" -y install "https://dl.fedoraproject.org/pub/epel/epel-release-latest-${el_major}.noarch.rpm"
             fi
-            "$pm" -y install python3 python3-systemd fail2ban nftables iptables ca-certificates curl logrotate
+            # curl-minimal already supports HTTPS; do not replace conflicting packages.
+            if ! command -v curl >/dev/null 2>&1; then "$pm" -y install curl; fi
+            "$pm" -y install python3 python3-systemd fail2ban nftables iptables ca-certificates logrotate
             ;;
         zypper)
             zypper --non-interactive refresh
